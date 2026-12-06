@@ -13,7 +13,9 @@
 //     SecretMetadata per entry without touching values.
 //   - GetValue calls GetSecretValue — only the agent should invoke this.
 //   - PutValue calls PutSecretValue, falling back to CreateSecret when
-//     the secret does not yet exist.
+//     the secret does not yet exist. Text goes in SecretString and binary
+//     in SecretBinary; an existing secret keeps the field it uses, which
+//     PutValue learns with one GetSecretValue first (core#32).
 //
 // Notes:
 //   - DescribeSecret does not expose a content checksum, so the Checksum
@@ -27,7 +29,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -277,10 +282,28 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 // PutValue writes a new secret version. If the secret does not exist
 // yet, PutSecretValue returns ResourceNotFoundException and PutValue
 // falls back to CreateSecret. Both paths return the resulting version.
+//
+// The value goes in SecretString or SecretBinary (core#32):
+//   - An existing secret keeps the field its current version uses, so a
+//     write never turns a text secret into a binary one or back. A text
+//     secret refuses a value that is not valid UTF-8 rather than flip.
+//   - A new secret, or one whose current version cannot be read for a
+//     reason other than not-found, gets the field the value calls for
+//     (fieldFor): text in SecretString, binary in SecretBinary.
 func (p *Provider) PutValue(ctx context.Context, ref providers.SecretRef, value providers.SecretValue, opts providers.PutOptions) (providers.SecretVersion, error) {
-	putIn := &secretsmanager.PutSecretValueInput{
-		SecretId:     awsv2.String(ref.Name),
-		SecretBinary: value.Bytes,
+	field, exists := p.currentField(ctx, ref.Name)
+	if !exists {
+		field = fieldFor(value, opts)
+	}
+	if field == fieldString && !utf8.Valid(value.Bytes) {
+		return providers.SecretVersion{}, fmt.Errorf("awssecretsmanager: put %s: %w", ref.Name, errNotText)
+	}
+
+	putIn := &secretsmanager.PutSecretValueInput{SecretId: awsv2.String(ref.Name)}
+	if field == fieldString {
+		putIn.SecretString = awsv2.String(string(value.Bytes))
+	} else {
+		putIn.SecretBinary = value.Bytes
 	}
 	if opts.IfMatch != "" {
 		putIn.ClientRequestToken = awsv2.String(opts.IfMatch)
@@ -297,10 +320,14 @@ func (p *Provider) PutValue(ctx context.Context, ref providers.SecretRef, value 
 	}
 
 	createIn := &secretsmanager.CreateSecretInput{
-		Name:         awsv2.String(ref.Name),
-		SecretBinary: value.Bytes,
-		Description:  awsv2.String("Managed by secrets-bridge"),
-		Tags:         labelsToTags(opts.Labels),
+		Name:        awsv2.String(ref.Name),
+		Description: awsv2.String("Managed by secrets-bridge"),
+		Tags:        labelsToTags(opts.Labels),
+	}
+	if field == fieldString {
+		createIn.SecretString = awsv2.String(string(value.Bytes))
+	} else {
+		createIn.SecretBinary = value.Bytes
 	}
 	createOut, err := p.client.CreateSecret(ctx, createIn)
 	if err != nil {
@@ -310,6 +337,60 @@ func (p *Provider) PutValue(ctx context.Context, ref providers.SecretRef, value 
 		ID:        derefString(createOut.VersionId),
 		CreatedAt: time.Now().UTC(),
 	}, nil
+}
+
+// secretField is where a value is stored in a Secrets Manager version.
+type secretField int
+
+const (
+	fieldString secretField = iota
+	fieldBinary
+)
+
+// errNotText refuses a write of non-UTF-8 bytes to a secret stored as
+// SecretString. It names no value.
+var errNotText = errors.New("the secret is stored as SecretString and the new value is not valid UTF-8 text")
+
+// currentField reports which field the current version of name uses.
+// exists is false when the secret was not found, or when its current
+// version could not be read (an access or transient error): the caller
+// then decides from the value. The value read is zeroed before return;
+// only the field it was in is kept.
+func (p *Provider) currentField(ctx context.Context, name string) (field secretField, exists bool) {
+	out, err := p.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{SecretId: awsv2.String(name)})
+	if err != nil || out == nil {
+		return fieldString, false
+	}
+	switch {
+	case out.SecretString != nil:
+		return fieldString, true
+	case out.SecretBinary != nil:
+		clear(out.SecretBinary)
+		return fieldBinary, true
+	}
+	return fieldString, false
+}
+
+// fieldFor picks the field for a value with no existing secret to
+// follow. An explicit binary content type, or bytes that are not valid
+// UTF-8, go to SecretBinary. Everything else is text and goes to
+// SecretString: text/*, application/json and +json types, and an empty
+// or unknown content type whose bytes are valid UTF-8. value.ContentType
+// wins over opts.ContentType.
+func fieldFor(value providers.SecretValue, opts providers.PutOptions) secretField {
+	ct := value.ContentType
+	if ct == "" {
+		ct = opts.ContentType
+	}
+	if mt, _, err := mime.ParseMediaType(ct); err == nil {
+		ct = mt
+	} else {
+		ct = strings.ToLower(strings.TrimSpace(ct))
+	}
+	if !utf8.Valid(value.Bytes) || ct == "application/octet-stream" {
+		return fieldBinary
+	}
+	return fieldString
 }
 
 // versionFromDescribe pulls the currently-active version ID out of a
