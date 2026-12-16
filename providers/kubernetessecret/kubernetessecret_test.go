@@ -2,13 +2,20 @@ package kubernetessecret
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -1067,23 +1074,46 @@ func TestInClusterConfig(t *testing.T) {
 }
 
 func TestNew(t *testing.T) {
-	base := providers.Config{
-		ConfigAuthMethod: AuthToken,
-		ConfigServer:     "https://kubernetes.default.svc:443",
-		ConfigToken:      "dev-token",
-		ConfigNamespace:  "apps",
-	}
-	withBase := func(mutate func(providers.Config)) providers.Config {
-		cfg := providers.Config{}
-		for k, v := range base {
-			cfg[k] = v
+	// in-cluster is the only auth method, so a valid config names a
+	// namespace and the environment supplies the rest.
+	inCluster := func(mutate func(providers.Config)) providers.Config {
+		cfg := providers.Config{ConfigNamespace: "apps"}
+		if mutate != nil {
+			mutate(cfg)
 		}
-		mutate(cfg)
 		return cfg
 	}
+	podEnv := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "token"), []byte("projected-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The in-cluster path loads saDir/ca.crt as its only trust
+		// anchor, so the fake pod needs a parsable certificate.
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		der, err := x509.CreateCertificate(rand.Reader,
+			&x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"}, IsCA: true, BasicConstraintsValid: true},
+			&x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"}, IsCA: true, BasicConstraintsValid: true},
+			&key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ca.crt"),
+			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+		t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+		return dir
+	}
 
-	t.Run("token auth", func(t *testing.T) {
-		got, err := New(t.Context(), base)
+	t.Run("in-cluster defaults", func(t *testing.T) {
+		dir := podEnv(t)
+		got, err := New(t.Context(), inCluster(func(c providers.Config) { c[ConfigServiceAccountDir] = dir }))
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -1102,19 +1132,17 @@ func TestNew(t *testing.T) {
 			cfg  providers.Config
 			want error
 		}{
-			{"unsupported auth method", withBase(func(c providers.Config) { c[ConfigAuthMethod] = "exec" }), ErrInvalidConfig},
-			{"token auth with no server", withBase(func(c providers.Config) { delete(c, ConfigServer) }), ErrInvalidConfig},
-			{"token auth with no token", withBase(func(c providers.Config) { delete(c, ConfigToken) }), ErrInvalidConfig},
-			{"plain http", withBase(func(c providers.Config) { c[ConfigServer] = "http://kubernetes.default.svc" }), ErrInvalidConfig},
-			{"a server with a path", withBase(func(c providers.Config) { c[ConfigServer] = "https://kubernetes.default.svc/api/v1" }), ErrInvalidConfig},
-			{"no namespace and no allowlist", withBase(func(c providers.Config) { delete(c, ConfigNamespace) }), ErrNamespaceRequired},
-			{"an invalid namespace", withBase(func(c providers.Config) { c[ConfigNamespace] = "Apps" }), ErrInvalidConfig},
-			{"an allowlist that is not a list", withBase(func(c providers.Config) { c[ConfigNamespaceAllowlist] = "apps" }), ErrInvalidConfig},
-			{"an allowlist of non-strings", withBase(func(c providers.Config) { c[ConfigNamespaceAllowlist] = []any{1} }), ErrInvalidConfig},
-			{"an invalid value key", withBase(func(c providers.Config) { c[ConfigValueKey] = "bad/key" }), ErrInvalidConfig},
+			{"unsupported auth method", inCluster(func(c providers.Config) { c[ConfigAuthMethod] = "exec" }), ErrInvalidConfig},
+			{"no namespace and no allowlist", inCluster(func(c providers.Config) { delete(c, ConfigNamespace) }), ErrNamespaceRequired},
+			{"an invalid namespace", inCluster(func(c providers.Config) { c[ConfigNamespace] = "Apps" }), ErrInvalidConfig},
+			{"an allowlist that is not a list", inCluster(func(c providers.Config) { c[ConfigNamespaceAllowlist] = "apps" }), ErrInvalidConfig},
+			{"an allowlist of non-strings", inCluster(func(c providers.Config) { c[ConfigNamespaceAllowlist] = []any{1} }), ErrInvalidConfig},
+			{"an invalid value key", inCluster(func(c providers.Config) { c[ConfigValueKey] = "bad/key" }), ErrInvalidConfig},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				dir := podEnv(t)
+				tc.cfg[ConfigServiceAccountDir] = dir
 				if _, err := New(t.Context(), tc.cfg); !errors.Is(err, tc.want) {
 					t.Fatalf("got %v, want %v", err, tc.want)
 				}
@@ -1123,8 +1151,10 @@ func TestNew(t *testing.T) {
 	})
 
 	t.Run("an allowlist alone is enough", func(t *testing.T) {
-		cfg := withBase(func(c providers.Config) {
+		dir := podEnv(t)
+		cfg := inCluster(func(c providers.Config) {
 			delete(c, ConfigNamespace)
+			c[ConfigServiceAccountDir] = dir
 			c[ConfigNamespaceAllowlist] = []any{"apps", "apps-uat"}
 		})
 		got, err := New(t.Context(), cfg)
@@ -1144,11 +1174,25 @@ func TestNew(t *testing.T) {
 	t.Run("in-cluster outside a pod", func(t *testing.T) {
 		t.Setenv("KUBERNETES_SERVICE_HOST", "")
 		t.Setenv("KUBERNETES_SERVICE_PORT", "")
-		_, err := New(t.Context(), providers.Config{ConfigNamespace: "apps"})
-		if !errors.Is(err, ErrNotInCluster) {
+		if _, err := New(t.Context(), providers.Config{ConfigNamespace: "apps"}); !errors.Is(err, ErrNotInCluster) {
 			t.Fatalf("expected ErrNotInCluster, got %v", err)
 		}
 	})
+}
+
+func TestNew_RefusesCredentialAndDestinationInConfig(t *testing.T) {
+	// A job payload reaches this connector as target_provider_config, so
+	// a config that named the destination and carried the credential
+	// would let a payload point this pod's own service account token at
+	// a host of the caller's choosing.
+	for _, k := range []string{"server", "token", "tokenFile", "caFile", "kubeconfig", "insecureHTTP"} {
+		if _, err := New(t.Context(), providers.Config{
+			ConfigNamespace: "tenant-a-uat",
+			k:               "anything",
+		}); !errors.Is(err, ErrCredentialInConfig) {
+			t.Errorf("config key %q: err = %v, want ErrCredentialInConfig", k, err)
+		}
+	}
 }
 
 func TestLabelSelectorQuery(t *testing.T) {

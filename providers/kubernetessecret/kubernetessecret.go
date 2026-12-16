@@ -199,20 +199,12 @@ const Kind = "kubernetes"
 
 // Config keys recognised by New.
 const (
-	// ConfigAuthMethod selects how the client authenticates:
-	// "in-cluster" (default) or "token".
+	// ConfigAuthMethod selects how the client authenticates. The only
+	// accepted value is "in-cluster", the default: the server comes from
+	// KUBERNETES_SERVICE_HOST and _PORT and the credential from the
+	// projected service account. Anything that would name another
+	// destination or carry a credential is refused (refusedConfigKeys).
 	ConfigAuthMethod = "authMethod"
-	// ConfigServer is the API server origin (https://host:port). Required
-	// with authMethod=token; derived from the environment in-cluster.
-	ConfigServer = "server"
-	// ConfigCAFile is a PEM bundle used as the ONLY trust anchor for the
-	// server certificate. Empty means the system roots.
-	ConfigCAFile = "caFile"
-	// ConfigTokenFile holds a bearer token that is re-read when it
-	// changes. This is how a projected service account token is used.
-	ConfigTokenFile = "tokenFile"
-	// ConfigToken is a static bearer token. Dev only.
-	ConfigToken = "token"
 	// ConfigNamespace is the default namespace for refs that carry no
 	// Scope. Required unless ConfigNamespaceAllowlist is set.
 	ConfigNamespace = "namespace"
@@ -231,16 +223,23 @@ const (
 	// ConfigValueKey is the single Secret key used for a value that is
 	// not a flat JSON object bundle. Defaults to "value".
 	ConfigValueKey = "valueKey"
-	// ConfigInsecureHTTP permits a plain http:// server. Dev only.
-	ConfigInsecureHTTP = "insecureHTTP"
 	// ConfigTimeoutSeconds is the per-request timeout. Zero means 10s.
 	ConfigTimeoutSeconds = "timeoutSeconds"
 )
 
+// refusedConfigKeys never come from config. Each one either names the
+// destination or carries the credential sent to it; see
+// ErrCredentialInConfig. They are refused rather than ignored, so an
+// operator who sets one is told instead of quietly getting in-cluster.
+var refusedConfigKeys = []string{
+	"server", "token", "tokenFile", "caFile", "insecureHTTP",
+	"bearerToken", "clientCertificate", "clientKey", "kubeconfig",
+	"password", "username",
+}
+
 // Auth methods accepted by ConfigAuthMethod.
 const (
 	AuthInCluster = "in-cluster"
-	AuthToken     = "token"
 )
 
 // ServiceAccountDir is where the kubelet mounts the pod's service
@@ -324,6 +323,15 @@ var (
 	// ErrForbidden is a 401/403. The Role is wrong; this is never
 	// reported as not-found.
 	ErrForbidden = errors.New("kubernetessecret: the API server refused the request; check the Role bound to this service account")
+
+	// ErrCredentialInConfig is returned by New when the config block
+	// carries connection identity or credential material. The agent
+	// builds a provider from a job payload's target_provider_config, so
+	// a config that said both where to connect and what credential to
+	// send would let a payload point this pod's own service account
+	// token at a host of the caller's choosing. The credential comes
+	// from the platform: the projected service account, nothing else.
+	ErrCredentialInConfig = errors.New("kubernetessecret: connection identity and credential material are not accepted in config")
 	// ErrInvalid is a 422: a rejected data key, a typed-Secret rule, or
 	// another validation failure. It is never retried.
 	ErrInvalid = errors.New("kubernetessecret: the API server rejected the object as invalid")
@@ -408,6 +416,11 @@ type Provider struct {
 // connection: a bad mount or an unusable server URL fails here, but the
 // first request happens on the first call.
 func New(_ context.Context, cfg providers.Config) (providers.Provider, error) {
+	for _, k := range refusedConfigKeys {
+		if _, ok := cfg[k]; ok {
+			return nil, fmt.Errorf("%w: %q", ErrCredentialInConfig, k)
+		}
+	}
 	saDir := stringFromCfg(cfg, ConfigServiceAccountDir)
 	if saDir == "" {
 		saDir = ServiceAccountDir
@@ -426,23 +439,9 @@ func New(_ context.Context, cfg providers.Config) (providers.Provider, error) {
 			return nil, err
 		}
 		rc = c
-	case AuthToken:
-		rc = restConfig{
-			Server:    stringFromCfg(cfg, ConfigServer),
-			CAFile:    stringFromCfg(cfg, ConfigCAFile),
-			TokenFile: stringFromCfg(cfg, ConfigTokenFile),
-			Token:     stringFromCfg(cfg, ConfigToken),
-		}
-		if rc.Server == "" {
-			return nil, fmt.Errorf("%w: %s is required with %s=%s", ErrInvalidConfig, ConfigServer, ConfigAuthMethod, AuthToken)
-		}
-		if rc.Token == "" && rc.TokenFile == "" {
-			return nil, fmt.Errorf("%w: %s=%s requires %s or %s", ErrInvalidConfig, ConfigAuthMethod, AuthToken, ConfigToken, ConfigTokenFile)
-		}
 	default:
 		return nil, fmt.Errorf("%w: unsupported %s %q", ErrInvalidConfig, ConfigAuthMethod, method)
 	}
-	rc.AllowInsecureHTTP = boolFromCfg(cfg, ConfigInsecureHTTP)
 	if secs := intFromCfg(cfg, ConfigTimeoutSeconds); secs > 0 {
 		rc.Timeout = time.Duration(secs) * time.Second
 	}
@@ -1568,31 +1567,31 @@ func newRESTClient(cfg restConfig) (*restClient, error) {
 // userinfo is refused.
 func parseServer(raw string, allowHTTP bool) (*url.URL, error) {
 	if raw == "" {
-		return nil, fmt.Errorf("%w: %s is required", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s is required", ErrInvalidConfig, "the API server URL")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		// url.Parse quotes its input; keep only the fact.
-		return nil, fmt.Errorf("%w: %s is not a valid URL", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s is not a valid URL", ErrInvalidConfig, "the API server URL")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
 		if !allowHTTP {
-			return nil, fmt.Errorf("%w: %s uses plain http://; set %s for dev only", ErrInvalidConfig, ConfigServer, ConfigInsecureHTTP)
+			return nil, fmt.Errorf("%w: %s uses plain http://", ErrInvalidConfig, "the API server URL")
 		}
 	default:
-		return nil, fmt.Errorf("%w: %s must be an https:// URL", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s must be an https:// URL", ErrInvalidConfig, "the API server URL")
 	}
 	switch {
 	case u.Host == "":
-		return nil, fmt.Errorf("%w: %s has no host", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s has no host", ErrInvalidConfig, "the API server URL")
 	case u.User != nil:
-		return nil, fmt.Errorf("%w: %s must not carry credentials", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s must not carry credentials", ErrInvalidConfig, "the API server URL")
 	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
-		return nil, fmt.Errorf("%w: %s must not carry a query or fragment", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s must not carry a query or fragment", ErrInvalidConfig, "the API server URL")
 	case u.Opaque != "", u.Path != "" && u.Path != "/":
-		return nil, fmt.Errorf("%w: %s must be an origin with no path", ErrInvalidConfig, ConfigServer)
+		return nil, fmt.Errorf("%w: %s must be an origin with no path", ErrInvalidConfig, "the API server URL")
 	}
 	return &url.URL{Scheme: strings.ToLower(u.Scheme), Host: u.Host}, nil
 }
