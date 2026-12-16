@@ -1279,17 +1279,6 @@ func stringFromCfg(cfg providers.Config, key string) string {
 	return ""
 }
 
-func boolFromCfg(cfg providers.Config, key string) bool {
-	switch v := cfg[key].(type) {
-	case bool:
-		return v
-	case string:
-		b, err := strconv.ParseBool(v)
-		return err == nil && b
-	}
-	return false
-}
-
 func intFromCfg(cfg providers.Config, key string) int {
 	switch v := cfg[key].(type) {
 	case int:
