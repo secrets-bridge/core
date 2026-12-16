@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	secretmanagerpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	gax "github.com/googleapis/gax-go/v2"
@@ -689,8 +690,8 @@ func TestGetValue_VerifiesChecksum(t *testing.T) {
 	if string(got.Bytes) != canary {
 		t.Fatal("GetValue returned the wrong bytes")
 	}
-	if got.ContentType != "application/octet-stream" {
-		t.Fatalf("ContentType: got %q want application/octet-stream", got.ContentType)
+	if got.ContentType != textContentType {
+		t.Fatalf("ContentType: got %q want %q", got.ContentType, textContentType)
 	}
 	if want := "projects/demo-project/secrets/app-db/versions/latest"; fc.accessReqs[0].GetName() != want {
 		t.Fatalf("access name: got %q want %q", fc.accessReqs[0].GetName(), want)
@@ -991,8 +992,15 @@ func TestPutValue_TextAndBinaryShareOneField(t *testing.T) {
 			if string(got.Bytes) != string(tc.bytes) {
 				t.Fatal("round trip changed the bytes")
 			}
-			if got.ContentType != "application/octet-stream" {
-				t.Fatalf("ContentType: got %q want application/octet-stream for every value", got.ContentType)
+			// The bytes decide the reported content type, because
+			// awssecretsmanager.fieldFor reads it to pick SecretString
+			// or SecretBinary (core#32).
+			want := "text/plain"
+			if !utf8.Valid(tc.bytes) {
+				want = "application/octet-stream"
+			}
+			if got.ContentType != want {
+				t.Fatalf("ContentType: got %q want %q", got.ContentType, want)
 			}
 		})
 	}
@@ -1224,3 +1232,44 @@ func TestClose_NoClientIsANoOp(t *testing.T) {
 
 // Provider must satisfy the interface the registry hands out.
 var _ providers.Provider = (*Provider)(nil)
+
+// A text value must not be reported as binary: awssecretsmanager.fieldFor
+// reads ContentType to choose SecretString or SecretBinary, so a GCP text
+// secret copied to AWS would land in SecretBinary and stop being readable
+// by the AWS console and by anything reading SecretString (core#32).
+func TestGetValue_TextIsNotReportedAsBinary(t *testing.T) {
+	text := []byte(`{"DB_PASSWORD":"hunter2"}`)
+	crc := crcOf(text)
+	fc := &fakeClient{
+		access: func(*secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error) {
+			return &secretmanagerpb.AccessSecretVersionResponse{
+				Payload: &secretmanagerpb.SecretPayload{Data: text, DataCrc32C: &crc},
+			}, nil
+		},
+	}
+	got, err := newTestProvider(t, fc, nil, nil).GetValue(t.Context(), providers.SecretRef{Provider: Kind, Name: "app-db"})
+	if err != nil {
+		t.Fatalf("GetValue: %v", err)
+	}
+	if got.ContentType != textContentType {
+		t.Fatalf("ContentType = %q, want %q: anything else sends this text to SecretBinary on AWS", got.ContentType, textContentType)
+	}
+}
+
+// A response carrying no payload must not panic. In the agent an
+// unrecovered panic on the job goroutine takes the whole process down
+// instead of failing the one job.
+func TestGetValue_NilPayloadDoesNotPanic(t *testing.T) {
+	fc := &fakeClient{
+		access: func(*secretmanagerpb.AccessSecretVersionRequest) (*secretmanagerpb.AccessSecretVersionResponse, error) {
+			return &secretmanagerpb.AccessSecretVersionResponse{Name: "projects/p/secrets/app-db/versions/1"}, nil
+		},
+	}
+	got, err := newTestProvider(t, fc, nil, nil).GetValue(t.Context(), providers.SecretRef{Provider: Kind, Name: "app-db"})
+	if err != nil {
+		t.Fatalf("GetValue: %v", err)
+	}
+	if len(got.Bytes) != 0 {
+		t.Fatalf("Bytes = %q, want empty", got.Bytes)
+	}
+}

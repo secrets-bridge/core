@@ -61,7 +61,7 @@
 //     the Console, Config Connector) reads the same bytes. PutValue
 //     therefore needs none of the currentField/fieldFor machinery and
 //     writes UTF-8 text and arbitrary binary through the same path.
-//   - GetValue reports ContentType "application/octet-stream" for
+//   - GetValue sniffs the bytes and reports ContentType "text/plain" for
 //     every value: the API has nowhere to store one, so a ContentType
 //     passed to PutValue does not survive a round trip.
 //   - Payloads are capped at 64 KiB. A larger value is refused with
@@ -148,6 +148,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	secretmanagerpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
@@ -166,6 +167,15 @@ import (
 const Kind = "gcp-sm"
 
 // Config keys recognised by New.
+// Content types GetValue reports. The API stores none, so the bytes are
+// sniffed. These two strings are the ones awssecretsmanager.fieldFor
+// reads to choose SecretString or SecretBinary, so reporting the binary
+// one for text would make a copy to AWS unreadable (core#32).
+const (
+	textContentType   = "text/plain"
+	binaryContentType = "application/octet-stream"
+)
+
 const (
 	// ConfigProject is the GCP project that holds the secrets. Used
 	// when a SecretRef.Scope or ProviderScope.Scope is empty; a
@@ -570,15 +580,28 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 		return providers.SecretValue{}, fmt.Errorf("gcpsecretmanager: get value %s: %w", ref, err)
 	}
 
-	data := out.GetPayload().GetData()
-	if want := out.GetPayload().DataCrc32C; want != nil {
-		if got := int64(crc32.Checksum(data, castagnoli)); got != *want {
+	// GetPayload() is nil-safe but the generated struct field is not: a
+	// response with no payload made the old `out.GetPayload().DataCrc32C`
+	// panic, which in the agent is an unrecovered panic on the job
+	// goroutine and takes the process down rather than failing one job.
+	payload := out.GetPayload()
+	data := payload.GetData()
+	if payload != nil && payload.DataCrc32C != nil {
+		if got := int64(crc32.Checksum(data, castagnoli)); got != *payload.DataCrc32C {
 			return providers.SecretValue{}, fmt.Errorf("gcpsecretmanager: get value %s: %w", ref, ErrChecksumMismatch)
 		}
 	}
-	// SecretPayload has one bytes field and no content-type, so every
-	// value reports the same ContentType (see the package doc).
-	return providers.SecretValue{Bytes: data, ContentType: "application/octet-stream"}, nil
+	// SecretPayload carries one bytes field and no content type, so the
+	// bytes are sniffed. Reporting "application/octet-stream" for text
+	// would re-enter core#32 from the source side: it is the exact
+	// discriminator awssecretsmanager.fieldFor reads, so a text value
+	// copied to AWS would land in SecretBinary and stop being readable
+	// by the AWS console and by anything reading SecretString.
+	contentType := textContentType
+	if !utf8.Valid(data) {
+		contentType = binaryContentType
+	}
+	return providers.SecretValue{Bytes: data, ContentType: contentType}, nil
 }
 
 // PutValue writes a new secret version. Secret data is immutable in
