@@ -1001,3 +1001,141 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// --- #42: a write with no labels must not drop the previous tags -------
+
+// Key Vault stores tags per version and SetSecret creates one, so an
+// omitted Tags does not inherit. PutOptions says nil leaves labels
+// unchanged, which means the connector has to send them again.
+func TestPutValue_NilLabelsCarriesTagsForward(t *testing.T) {
+	created := time.Now().Add(-time.Hour)
+	c := &fakeClient{
+		versionPages: []azsecrets.ListSecretPropertiesVersionsResponse{
+			versionsPage(&azsecrets.SecretProperties{
+				ID:         secretID("db-password", "v1"),
+				Attributes: &azsecrets.SecretAttributes{Created: &created},
+				Tags:       map[string]*string{"owner": ptr("team-alpha"), "tier": ptr("prod")},
+			}),
+		},
+		setResp: azsecrets.SetSecretResponse{
+			Secret: azsecrets.Secret{ID: secretID("db-password", "v2")},
+		},
+	}
+	p := newTestProvider(c)
+
+	if _, err := p.PutValue(t.Context(), providers.SecretRef{Name: "db-password"},
+		providers.SecretValue{Bytes: []byte("hunter2")}, providers.PutOptions{}); err != nil {
+		t.Fatalf("PutValue: %v", err)
+	}
+
+	got := c.lastSetParams.Tags
+	if len(got) != 2 {
+		t.Fatalf("the new version was written with %d tags, want the previous version's 2 carried forward", len(got))
+	}
+	if got["owner"] == nil || *got["owner"] != "team-alpha" {
+		t.Fatalf("owner tag not carried forward: %v", got)
+	}
+	if got["tier"] == nil || *got["tier"] != "prod" {
+		t.Fatalf("tier tag not carried forward: %v", got)
+	}
+	// The lookup must be metadata-only; there is no reason for a tag
+	// read to pull a value into memory.
+	if c.getCalls != 0 {
+		t.Fatalf("carrying tags forward called GetSecret %d times; the versions pager returns no value", c.getCalls)
+	}
+}
+
+// The newest version is the one whose tags represent "current".
+func TestPutValue_CarriesTagsFromNewestVersion(t *testing.T) {
+	older := time.Now().Add(-2 * time.Hour)
+	newer := time.Now().Add(-time.Hour)
+	c := &fakeClient{
+		versionPages: []azsecrets.ListSecretPropertiesVersionsResponse{
+			versionsPage(
+				&azsecrets.SecretProperties{
+					ID:         secretID("db-password", "v-old"),
+					Attributes: &azsecrets.SecretAttributes{Created: &older},
+					Tags:       map[string]*string{"owner": ptr("stale")},
+				},
+				&azsecrets.SecretProperties{
+					ID:         secretID("db-password", "v-new"),
+					Attributes: &azsecrets.SecretAttributes{Created: &newer},
+					Tags:       map[string]*string{"owner": ptr("current")},
+				},
+			),
+		},
+		setResp: azsecrets.SetSecretResponse{Secret: azsecrets.Secret{ID: secretID("db-password", "v3")}},
+	}
+	p := newTestProvider(c)
+
+	if _, err := p.PutValue(t.Context(), providers.SecretRef{Name: "db-password"},
+		providers.SecretValue{Bytes: []byte("x")}, providers.PutOptions{}); err != nil {
+		t.Fatalf("PutValue: %v", err)
+	}
+	if v := c.lastSetParams.Tags["owner"]; v == nil || *v != "current" {
+		t.Fatalf("carried tags from the wrong version: %v", c.lastSetParams.Tags)
+	}
+}
+
+// Explicit labels replace, and must not trigger the carry-forward read.
+func TestPutValue_ExplicitLabelsReplaceWithoutALookup(t *testing.T) {
+	c := &fakeClient{
+		setResp: azsecrets.SetSecretResponse{Secret: azsecrets.Secret{ID: secretID("db-password", "v2")}},
+	}
+	p := newTestProvider(c)
+
+	if _, err := p.PutValue(t.Context(), providers.SecretRef{Name: "db-password"},
+		providers.SecretValue{Bytes: []byte("x")},
+		providers.PutOptions{Labels: map[string]string{"owner": "team-beta"}}); err != nil {
+		t.Fatalf("PutValue: %v", err)
+	}
+	if c.lastVersionsOf != "" {
+		t.Fatal("explicit labels should not pay for a tag lookup")
+	}
+	if v := c.lastSetParams.Tags["owner"]; v == nil || *v != "team-beta" {
+		t.Fatalf("explicit tags not sent: %v", c.lastSetParams.Tags)
+	}
+}
+
+// A secret being created for the first time has nothing to carry, and
+// that is not an error.
+func TestPutValue_NewSecretNeedsNoCarryForward(t *testing.T) {
+	c := &fakeClient{
+		versionsErr: responseError(http.StatusNotFound, errorCodeSecretNotFound),
+		setResp:     azsecrets.SetSecretResponse{Secret: azsecrets.Secret{ID: secretID("db-password", "v1")}},
+	}
+	p := newTestProvider(c)
+
+	if _, err := p.PutValue(t.Context(), providers.SecretRef{Name: "db-password"},
+		providers.SecretValue{Bytes: []byte("x")}, providers.PutOptions{}); err != nil {
+		t.Fatalf("PutValue on a new secret: %v", err)
+	}
+	if c.setCalls != 1 {
+		t.Fatalf("SetSecall calls = %d want 1", c.setCalls)
+	}
+	if len(c.lastSetParams.Tags) != 0 {
+		t.Fatalf("a new secret should carry no tags: %v", c.lastSetParams.Tags)
+	}
+}
+
+// A lookup failure that is not "not found" must not be swallowed: the
+// write would otherwise silently drop tags, which is the bug.
+func TestPutValue_CarryForwardFailureIsNotSwallowed(t *testing.T) {
+	c := &fakeClient{
+		versionsErr: errors.New("throttled"),
+		setResp:     azsecrets.SetSecretResponse{Secret: azsecrets.Secret{ID: secretID("db-password", "v2")}},
+	}
+	p := newTestProvider(c)
+
+	_, err := p.PutValue(t.Context(), providers.SecretRef{Name: "db-password"},
+		providers.SecretValue{Bytes: []byte("x")}, providers.PutOptions{})
+	if err == nil {
+		t.Fatal("a failed tag lookup must fail the write rather than drop the tags")
+	}
+	if c.setCalls != 0 {
+		t.Fatalf("SetSecret ran %d times after the lookup failed", c.setCalls)
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("error leaked the value: %v", err)
+	}
+}
