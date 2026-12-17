@@ -2,7 +2,10 @@ package vault
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -524,4 +527,143 @@ func indexOf(haystack, needle string) int {
 		}
 	}
 	return -1
+}
+
+// --- #43: a full page is indistinguishable from a truncated one --------
+
+// keyList builds a LIST response holding n leaf keys, and the per-leaf
+// metadata reads ListMetadata makes for each of them.
+func keyList(n int, dir string, reads map[string]*vaultapi.Secret) *vaultapi.Secret {
+	keys := make([]any, 0, n)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("key-%03d", i)
+		keys = append(keys, name)
+		leaf := name
+		if dir != "" {
+			leaf = dir + "/" + name
+		}
+		reads["kv/metadata/"+leaf] = &vaultapi.Secret{Data: map[string]any{
+			"current_version": json.Number("1"),
+		}}
+	}
+	return &vaultapi.Secret{Data: map[string]any{"keys": keys}}
+}
+
+// Real Vault returns every key in one LIST, so a directory holding
+// exactly 100 of them is ordinary there. The guard stays off unless an
+// operator says the server paginates, which keeps this the default.
+func TestListMetadata_FullPageIsFineWithoutPageSize(t *testing.T) {
+	reads := map[string]*vaultapi.Secret{}
+	fl := &fakeLogical{
+		listResp: map[string]*vaultapi.Secret{"kv/metadata": keyList(100, "", reads)},
+		readResp: reads,
+	}
+	p := newTestProvider(fl, "")
+	got, err := p.ListMetadata(t.Context(), providers.ProviderScope{Provider: Kind})
+	if err != nil {
+		t.Fatalf("a 100-key directory must not be an error on real Vault: %v", err)
+	}
+	if len(got) != 100 {
+		t.Fatalf("got %d entries want 100", len(got))
+	}
+}
+
+// OVHcloud KMS paginates a KV v2 LIST with X-Pagination-Size and
+// X-Pagination-Cursor headers that hashicorp/vault/api neither sends nor
+// follows, so a directory over the page size came back short with no
+// error at all. Reporting a partial catalog as a complete one is the
+// failure worth preventing.
+func TestListMetadata_FullPageFailsWhenServerPaginates(t *testing.T) {
+	reads := map[string]*vaultapi.Secret{}
+	fl := &fakeLogical{
+		listResp: map[string]*vaultapi.Secret{"kv/metadata": keyList(100, "", reads)},
+		readResp: reads,
+	}
+	p := newTestProvider(fl, "")
+	p.listPageSize = 100
+
+	_, err := p.ListMetadata(t.Context(), providers.ProviderScope{Provider: Kind})
+	if err == nil {
+		t.Fatal("a directory at exactly the page size must not be reported as complete")
+	}
+	if !errors.Is(err, ErrListMaybeTruncated) {
+		t.Fatalf("got %v want ErrListMaybeTruncated", err)
+	}
+	if !strings.Contains(err.Error(), "kv/metadata") {
+		t.Fatalf("the error should name the directory: %v", err)
+	}
+}
+
+// Below the page size there is nothing ambiguous.
+func TestListMetadata_ShortPageIsCompleteEvenWhenServerPaginates(t *testing.T) {
+	reads := map[string]*vaultapi.Secret{}
+	fl := &fakeLogical{
+		listResp: map[string]*vaultapi.Secret{"kv/metadata": keyList(99, "", reads)},
+		readResp: reads,
+	}
+	p := newTestProvider(fl, "")
+	p.listPageSize = 100
+
+	got, err := p.ListMetadata(t.Context(), providers.ProviderScope{Provider: Kind})
+	if err != nil {
+		t.Fatalf("99 keys under a page size of 100 is complete: %v", err)
+	}
+	if len(got) != 99 {
+		t.Fatalf("got %d entries want 99", len(got))
+	}
+}
+
+// The walk recurses, and a truncated subdirectory is just as wrong as a
+// truncated root.
+func TestListMetadata_TruncationDetectedInASubdirectory(t *testing.T) {
+	reads := map[string]*vaultapi.Secret{}
+	fl := &fakeLogical{
+		listResp: map[string]*vaultapi.Secret{
+			"kv/metadata":            {Data: map[string]any{"keys": []any{"team-alpha/"}}},
+			"kv/metadata/team-alpha": keyList(10, "team-alpha", reads),
+		},
+		readResp: reads,
+	}
+	p := newTestProvider(fl, "")
+	p.listPageSize = 10
+
+	_, err := p.ListMetadata(t.Context(), providers.ProviderScope{Provider: Kind})
+	if !errors.Is(err, ErrListMaybeTruncated) {
+		t.Fatalf("got %v want ErrListMaybeTruncated for the subdirectory", err)
+	}
+	if !strings.Contains(err.Error(), "team-alpha") {
+		t.Fatalf("the error should name the subdirectory: %v", err)
+	}
+}
+
+func TestReadListPageSize(t *testing.T) {
+	ok := []struct {
+		in   any
+		want int
+	}{
+		{nil, 0},
+		{0, 0},
+		{100, 100},
+		{int64(100), 100},
+		{float64(100), 100},
+		{"100", 100},
+		{"", 0},
+		{" 100 ", 100},
+	}
+	for _, c := range ok {
+		got, err := readListPageSize(c.in)
+		if err != nil {
+			t.Fatalf("readListPageSize(%#v) = %v", c.in, err)
+		}
+		if got != c.want {
+			t.Fatalf("readListPageSize(%#v) = %d want %d", c.in, got, c.want)
+		}
+	}
+
+	// A typo must not quietly leave the guard off.
+	for _, in := range []any{"many", 100.5, -1, true, []string{"100"}} {
+		if _, err := readListPageSize(in); err == nil {
+			t.Fatalf("readListPageSize(%#v) should be an error", in)
+		}
+	}
 }
