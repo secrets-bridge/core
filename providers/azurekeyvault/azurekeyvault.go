@@ -570,9 +570,28 @@ func (p *Provider) PutValue(ctx context.Context, ref providers.SecretRef, value 
 			ref, ErrValueTooLarge, len(payload), maxValueBytes)
 	}
 
+	tags := labelsToTags(opts.Labels)
+	if opts.Labels == nil {
+		// Key Vault stores tags per VERSION, and SetSecret creates a
+		// version. azsecrets omits a nil Tags from the request body, and
+		// an omitted Tags does not inherit: the new version comes back
+		// with none. PutOptions says "nil leaves labels unchanged", so
+		// the only way to honour that is to read the current version's
+		// tags and send them again (#42).
+		//
+		// That costs one metadata call per write. awssecretsmanager
+		// needs no equivalent because PutSecretValue has no Tags field
+		// at all, so a write there cannot drop them.
+		carried, err := p.currentTags(ctx, ref.Name)
+		if err != nil {
+			return providers.SecretVersion{}, fmt.Errorf("azurekeyvault: put %s: carry tags forward: %w", ref, err)
+		}
+		tags = carried
+	}
+
 	params := azsecrets.SetSecretParameters{
 		Value: &payload,
-		Tags:  labelsToTags(opts.Labels),
+		Tags:  tags,
 	}
 	if contentType != "" {
 		params.ContentType = &contentType
@@ -770,6 +789,47 @@ func matchesAll(got, want map[string]string) bool {
 
 // tagsToLabels dereferences Key Vault's map[string]*string tags, skipping
 // nil values.
+// currentTags returns the tags on the secret's newest version, or nil
+// when the secret does not exist yet.
+//
+// It reads them from the versions pager, which returns SecretProperties
+// and no value, rather than from GetSecret. PutValue runs in the agent
+// and is allowed to touch values, but there is no reason for a tag
+// lookup to pull one into memory.
+func (p *Provider) currentTags(ctx context.Context, name string) (map[string]*string, error) {
+	var (
+		selected *azsecrets.SecretProperties
+		created  time.Time
+	)
+	pager := p.client.NewListSecretPropertiesVersionsPager(name, nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			if isNotFound(err) {
+				// A secret being created for the first time has nothing
+				// to carry forward, which is not an error.
+				return nil, nil
+			}
+			return nil, err
+		}
+		for _, props := range page.Value {
+			if props == nil {
+				continue
+			}
+			if _, _, ok := parseSecretID(props.ID); !ok {
+				continue
+			}
+			if at := attrCreated(props.Attributes); selected == nil || at.After(created) {
+				selected, created = props, at
+			}
+		}
+	}
+	if selected == nil {
+		return nil, nil
+	}
+	return selected.Tags, nil
+}
+
 func tagsToLabels(tags map[string]*string) map[string]string {
 	if len(tags) == 0 {
 		return nil
