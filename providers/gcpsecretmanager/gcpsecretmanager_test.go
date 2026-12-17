@@ -1273,3 +1273,188 @@ func TestGetValue_NilPayloadDoesNotPanic(t *testing.T) {
 		t.Fatalf("Bytes = %q, want empty", got.Bytes)
 	}
 }
+
+// --- #39: the allowlist must not narrow what a filter can find ----------
+
+// The allowlist used to run first, so a filter keyed on something the
+// allowlist hid matched nothing. The server-side pushdown had already
+// returned the right row and the client-side pass dropped it, which
+// made narrowing a catalog view silently shrink what it could find.
+func TestListMetadata_LabelFilterIgnoresAllowlist(t *testing.T) {
+	pager := &fakePager{pages: [][]*secretmanagerpb.Secret{{
+		secretPB("projects/demo-project/secrets/one",
+			map[string]string{"tenant": "team-alpha", "environment": "production"}, nil, time.Time{}),
+	}}}
+	p := newTestProvider(t, &fakeClient{}, pager.page, providers.Config{
+		ConfigProject:        "demo-project",
+		ConfigLabelFilter:    map[string]string{"tenant": "team-alpha"},
+		ConfigLabelAllowlist: []string{"environment"},
+	})
+
+	got, err := p.ListMetadata(t.Context(), providers.ProviderScope{Provider: Kind})
+	if err != nil {
+		t.Fatalf("ListMetadata: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("the allowlist hid the key the filter matches on, dropping the row: got %d want 1", len(got))
+	}
+	if _, leaked := got[0].Labels["tenant"]; leaked {
+		t.Fatal("tenant is outside the allowlist and must not be exposed")
+	}
+	if got[0].Labels["environment"] != "production" {
+		t.Fatalf("allowlisted label missing: %v", got[0].Labels)
+	}
+}
+
+// Same ordering, for a caller's selector.
+func TestListMetadata_ScopeSelectorIgnoresAllowlist(t *testing.T) {
+	pager := &fakePager{pages: [][]*secretmanagerpb.Secret{{
+		secretPB("projects/demo-project/secrets/one",
+			map[string]string{"tenant": "team-alpha", "environment": "production"}, nil, time.Time{}),
+	}}}
+	p := newTestProvider(t, &fakeClient{}, pager.page, providers.Config{
+		ConfigProject:        "demo-project",
+		ConfigLabelAllowlist: []string{"environment"},
+	})
+
+	got, err := p.ListMetadata(t.Context(), providers.ProviderScope{
+		Provider:      Kind,
+		LabelSelector: map[string]string{"tenant": "team-alpha"},
+	})
+	if err != nil {
+		t.Fatalf("ListMetadata: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d want 1: a hidden key must still be selectable", len(got))
+	}
+}
+
+// --- #40: an annotation must not satisfy the tenant boundary ------------
+
+// ConfigLabelFilter is documented as the boundary a misconfigured caller
+// cannot enumerate past. A secret with no labels at all used to pass it
+// through an annotation of the same name.
+func TestListMetadata_AnnotationCannotSatisfyLabelFilter(t *testing.T) {
+	pager := &fakePager{pages: [][]*secretmanagerpb.Secret{{
+		// No labels. Only an annotation that looks like the boundary.
+		secretPB("projects/demo-project/secrets/impostor",
+			nil, map[string]string{"tenant": "team-alpha"}, time.Time{}),
+		secretPB("projects/demo-project/secrets/genuine",
+			map[string]string{"tenant": "team-alpha"}, nil, time.Time{}),
+	}}}
+	p := newTestProvider(t, &fakeClient{}, pager.page, providers.Config{
+		ConfigProject:     "demo-project",
+		ConfigLabelFilter: map[string]string{"tenant": "team-alpha"},
+		ConfigAnnotations: true,
+	})
+
+	got, err := p.ListMetadata(t.Context(), providers.ProviderScope{Provider: Kind})
+	if err != nil {
+		t.Fatalf("ListMetadata: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d entries want 1; an annotation satisfied a label-scoped boundary", len(got))
+	}
+	if got[0].Ref.Name != "genuine" {
+		t.Fatalf("wrong secret survived the boundary: %q", got[0].Ref.Name)
+	}
+}
+
+// The asymmetry is deliberate and worth pinning: the operator-pinned
+// boundary is labels only, while a caller's selector may also match an
+// annotation, because that is what the caller sees in the catalog.
+func TestListMetadata_AnnotationStillSatisfiesScopeSelector(t *testing.T) {
+	pager := &fakePager{pages: [][]*secretmanagerpb.Secret{{
+		secretPB("projects/demo-project/secrets/one",
+			nil, map[string]string{"owner-notes": "keep"}, time.Time{}),
+	}}}
+	p := newTestProvider(t, &fakeClient{}, pager.page, providers.Config{
+		ConfigProject:     "demo-project",
+		ConfigAnnotations: true,
+	})
+
+	got, err := p.ListMetadata(t.Context(), providers.ProviderScope{
+		Provider:      Kind,
+		LabelSelector: map[string]string{"owner-notes": "keep"},
+	})
+	if err != nil {
+		t.Fatalf("ListMetadata: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d want 1: a caller's selector should still see annotations", len(got))
+	}
+}
+
+// --- #41: the endpoint reaches the credential, so validate it -----------
+
+func TestValidateEndpoint(t *testing.T) {
+	ok := []string{
+		"",
+		"secretmanager.googleapis.com:443",
+		"secretmanager.europe-west1.rep.googleapis.com:443",
+		"https://secretmanager.googleapis.com",
+		"https://secretmanager.googleapis.com:443",
+		"localhost:8085",
+		"https://secretmanager.googleapis.com/",
+	}
+	for _, e := range ok {
+		t.Run("ok/"+e, func(t *testing.T) {
+			if err := validateEndpoint(e); err != nil {
+				t.Fatalf("validateEndpoint(%q) = %v, want nil", e, err)
+			}
+		})
+	}
+
+	bad := []struct{ in, want string }{
+		// Application Default Credentials attach a cloud-platform-scoped
+		// bearer token whatever the host, so a plaintext or
+		// attacker-named endpoint is a credential-exfil primitive.
+		{"http://attacker.example.com", "must be https or a bare host:port"},
+		{"gopher://attacker.example.com", "must be https or a bare host:port"},
+		{"https://user:pass@attacker.example.com", "must not carry credentials"},
+		{"secretmanager.googleapis.com@attacker.example.com", "must not carry credentials"},
+		{"https://attacker.example.com/v1/steal", "no path"},
+		{"https://", "has no host"},
+		{"host:notaport", "invalid port"},
+		{"host:0", "invalid port"},
+		{"host:70000", "invalid port"},
+		{"host name:443", "invalid character"},
+	}
+	for _, c := range bad {
+		t.Run("bad/"+c.in, func(t *testing.T) {
+			err := validateEndpoint(c.in)
+			if err == nil {
+				t.Fatalf("validateEndpoint(%q) = nil, want an error", c.in)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("validateEndpoint(%q) = %v, want an error containing %q", c.in, err, c.want)
+			}
+		})
+	}
+}
+
+// The validator has to run from parseConfig, or it protects nothing.
+func TestParseConfig_RejectsBadEndpoint(t *testing.T) {
+	_, err := parseConfig(providers.Config{
+		ConfigProject:  "demo-project",
+		ConfigEndpoint: "http://attacker.example.com",
+	})
+	if err == nil || !strings.Contains(err.Error(), ConfigEndpoint) {
+		t.Fatalf("got %v want parseConfig to reject the endpoint", err)
+	}
+}
+
+// A location derives an endpoint internally; that derived value must
+// still pass the validator rather than bypass it.
+func TestParseConfig_DerivedRegionalEndpointIsValid(t *testing.T) {
+	set, err := parseConfig(providers.Config{
+		ConfigProject:  "demo-project",
+		ConfigLocation: "europe-west1",
+	})
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if set.endpoint != "secretmanager.europe-west1.rep.googleapis.com:443" {
+		t.Fatalf("derived endpoint = %q", set.endpoint)
+	}
+}
