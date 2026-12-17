@@ -146,6 +146,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -394,6 +395,10 @@ func parseConfig(cfg providers.Config) (settings, error) {
 		}
 	}
 
+	if err := validateEndpoint(set.endpoint); err != nil {
+		return settings{}, err
+	}
+
 	if set.replication == "" {
 		set.replication = replicationAutomatic
 	}
@@ -468,7 +473,7 @@ func (p *Provider) GetMetadata(ctx context.Context, ref providers.SecretRef) (pr
 
 	md := providers.SecretMetadata{
 		Ref:       ref,
-		Labels:    p.labelsFrom(sec),
+		Labels:    p.exposedLabels(sec),
 		CreatedAt: tsTime(sec.GetCreateTime()),
 		// Checksum is intentionally empty: SecretVersion exposes
 		// clientSpecifiedPayloadChecksum (a bool) but not the crc32c
@@ -534,13 +539,16 @@ func (p *Provider) ListMetadata(ctx context.Context, scope providers.ProviderSco
 			if id == "" {
 				continue
 			}
-			labels := p.labelsFrom(s)
-			if !matchesAll(labels, p.set.labelFilter) {
+			// Match against the full sets, expose the allowlisted
+			// subset (#39). The boundary is labels only; the caller's
+			// selector may also see annotations (#40).
+			if !matchesAll(boundaryLabels(s), p.set.labelFilter) {
 				continue
 			}
-			if !matchesAll(labels, scope.LabelSelector) {
+			if !matchesAll(p.selectableLabels(s), scope.LabelSelector) {
 				continue
 			}
+			labels := p.exposedLabels(s)
 			out = append(out, providers.SecretMetadata{
 				Ref: providers.SecretRef{
 					Provider: Kind,
@@ -748,7 +756,52 @@ func versionName(secretName, version string) string {
 // opt-in. See the package doc's "Labels trust boundary" note. Labels
 // are applied after annotations, so a label wins a key collision. No
 // secret DATA is ever copied here.
-func (p *Provider) labelsFrom(sec *secretmanagerpb.Secret) map[string]string {
+// Three different label sets, for three different jobs. Conflating them
+// caused #39 and #40, so they are named rather than inlined.
+//
+// The allowlist is applied to NEITHER matching set. It controls what
+// crosses into the catalog, and narrowing a view must never narrow what
+// that view can find (#39).
+
+// boundaryLabels is what ConfigLabelFilter matches against: the
+// secret's labels as Google holds them, with no annotations folded in.
+//
+// ConfigLabelFilter is documented as a tenant boundary, "a provider
+// instance pinned to a tenant or environment sets this so a
+// misconfigured caller cannot enumerate past that boundary". Annotations
+// are not labels, and letting one satisfy that boundary meant a secret
+// with no labels at all could pass it (#40).
+func boundaryLabels(sec *secretmanagerpb.Secret) map[string]string {
+	return sec.GetLabels()
+}
+
+// selectableLabels is what a caller's ProviderScope.LabelSelector
+// matches against: labels, plus annotations when ConfigAnnotations is
+// on, because those are what the caller sees in the catalog.
+//
+// This is deliberately wider than boundaryLabels. The scope selector
+// narrows a view inside a boundary the caller has already passed; it is
+// not itself a boundary. Google's API cannot filter on annotations,
+// which is why enabling them turns off the server-side filter pushdown
+// and this match runs client-side instead.
+func (p *Provider) selectableLabels(sec *secretmanagerpb.Secret) map[string]string {
+	if !p.set.annotations {
+		return sec.GetLabels()
+	}
+	out := map[string]string{}
+	for k, v := range sec.GetAnnotations() {
+		out[k] = v
+	}
+	for k, v := range sec.GetLabels() {
+		out[k] = v
+	}
+	return out
+}
+
+// exposedLabels returns what crosses into SecretMetadata.Labels: the
+// allowlisted keys, plus annotations when ConfigAnnotations is on.
+// It runs AFTER both matches, never before.
+func (p *Provider) exposedLabels(sec *secretmanagerpb.Secret) map[string]string {
 	out := map[string]string{}
 	if p.set.annotations {
 		for k, v := range sec.GetAnnotations() {
@@ -881,6 +934,65 @@ func validateProject(project string) error {
 
 // validateLocation refuses a location that could not appear in a
 // resource name or an endpoint.
+// validateEndpoint checks ConfigEndpoint before it reaches
+// option.WithEndpoint.
+//
+// Application Default Credentials mint a cloud-platform-scoped OAuth2
+// bearer token, and the transport attaches it to every call whatever
+// the host. An endpoint nobody checked is therefore a way to send that
+// token somewhere it can be captured and replayed against the real API
+// (#41). The agent refuses this key in a job payload for the same
+// reason, but an operator can still set it, and a typo should not be
+// able to send credentials to a host they did not mean.
+//
+// Accepts the bare host:port form the regional endpoints use
+// (secretmanager.europe-west1.rep.googleapis.com:443) and an explicit
+// https:// URL. Everything else is refused.
+func validateEndpoint(endpoint string) error {
+	e := strings.TrimSpace(endpoint)
+	if e == "" {
+		return nil
+	}
+	if strings.Contains(e, "@") {
+		return fmt.Errorf("gcpsecretmanager: config.%s must not carry credentials", ConfigEndpoint)
+	}
+	rest := e
+	switch {
+	case strings.HasPrefix(e, "https://"):
+		rest = strings.TrimPrefix(e, "https://")
+	case strings.Contains(e, "://"):
+		scheme, _, _ := strings.Cut(e, "://")
+		return fmt.Errorf("gcpsecretmanager: config.%s must be https or a bare host:port, got scheme %q; a plaintext or non-HTTP endpoint would expose the credential the transport attaches",
+			ConfigEndpoint, scheme)
+	}
+	// A path would silently be dropped by the SDK, so a value carrying
+	// one does not mean what whoever wrote it thinks.
+	if i := strings.IndexAny(rest, "/?#"); i != -1 {
+		if strings.TrimRight(rest[i:], "/") != "" {
+			return fmt.Errorf("gcpsecretmanager: config.%s must be a host, optionally with a port, and no path", ConfigEndpoint)
+		}
+		rest = rest[:i]
+	}
+	host := rest
+	if h, port, ok := strings.Cut(rest, ":"); ok {
+		host = h
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("gcpsecretmanager: config.%s has an invalid port %q", ConfigEndpoint, port)
+		}
+	}
+	if host == "" {
+		return fmt.Errorf("gcpsecretmanager: config.%s has no host", ConfigEndpoint)
+	}
+	for _, r := range host {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-':
+		default:
+			return fmt.Errorf("gcpsecretmanager: config.%s host %q contains an invalid character %q", ConfigEndpoint, host, r)
+		}
+	}
+	return nil
+}
+
 func validateLocation(location string) error {
 	if location == "" {
 		return fmt.Errorf("%w: the location is empty", ErrInvalidScope)
