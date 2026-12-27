@@ -60,6 +60,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +95,26 @@ const (
 	// default. See the package doc's "custom_metadata trust boundary"
 	// note for why a deployment might want to set this.
 	ConfigLabelAllowlist = "labelAllowlist"
+	// ConfigListPageSize guards against a silently truncated LIST.
+	//
+	// Real Vault does not paginate a KV v2 LIST: one call returns every
+	// key in the directory. Some API-compatible implementations do.
+	// OVHcloud KMS paginates with X-Pagination-Size (10 to 100, default
+	// 100) and X-Pagination-Cursor request headers, and
+	// hashicorp/vault/api neither sends nor follows them, so a
+	// directory with more than 100 keys returns the first 100 with no
+	// error and nothing to say more exist. Discovery would report a
+	// partial catalog as a complete one.
+	//
+	// Set this to the server's page size (100 for OVHcloud) and a
+	// directory whose LIST comes back at exactly that size is treated as
+	// possibly truncated and fails, instead of being reported as
+	// complete. Unset (the default) keeps the behaviour real Vault
+	// needs: a directory holding exactly 100 keys is not an error there.
+	//
+	// This is detection, not pagination. Following the cursor needs the
+	// raw-response API so the connector can read and send those headers.
+	ConfigListPageSize = "listPageSize"
 )
 
 const (
@@ -110,6 +131,12 @@ const (
 // to the control plane. It is deliberately distinct from
 // providers.ErrNotFound: the request was refused, not looked up.
 var ErrInvalidPath = errors.New("vault: invalid path")
+
+// ErrListMaybeTruncated is returned when a directory's LIST comes back
+// at exactly ConfigListPageSize entries. At that point a complete page
+// and a truncated one are indistinguishable, and reporting a partial
+// catalog as complete is the worse of the two failures.
+var ErrListMaybeTruncated = errors.New("vault: list may be truncated")
 
 // Names of the path parts, used in ErrInvalidPath messages.
 const (
@@ -145,6 +172,11 @@ type Provider struct {
 	logical  vaultLogical
 	kvMount  string
 	kvPrefix string
+
+	// listPageSize, when non-zero, is the server's LIST page size. A
+	// directory that comes back at exactly this size is treated as
+	// possibly truncated. See ConfigListPageSize.
+	listPageSize int
 
 	// labelAllowlist restricts which custom_metadata keys are copied
 	// into SecretMetadata.Labels. nil means "no allowlist" — every key
@@ -193,11 +225,17 @@ func New(ctx context.Context, cfg providers.Config) (providers.Provider, error) 
 		return nil, fmt.Errorf("vault: %w", err)
 	}
 
+	listPageSize, err := readListPageSize(cfg[ConfigListPageSize])
+	if err != nil {
+		return nil, err
+	}
+
 	p := &Provider{
 		logical:        vc.Logical(),
 		kvMount:        kvMount,
 		kvPrefix:       kvPrefix,
 		labelAllowlist: labelAllowlist,
+		listPageSize:   listPageSize,
 	}
 
 	method := stringFromCfg(cfg, ConfigAuthMethod)
@@ -599,6 +637,16 @@ func (p *Provider) walk(ctx context.Context, prefix, suffix string, out *[]strin
 	if !ok {
 		return nil
 	}
+	// A page that comes back exactly full is indistinguishable from a
+	// truncated one, and a catalog that is quietly short is worse than
+	// one that fails. Only checked when the operator has told us the
+	// server paginates; real Vault does not, and a directory holding
+	// exactly this many keys is normal there.
+	if p.listPageSize > 0 && len(keysRaw) >= p.listPageSize {
+		return fmt.Errorf("%w: %s returned %d keys at the configured %s of %d, so more may exist that this client cannot reach; "+
+			"hashicorp/vault/api does not send or follow the pagination headers an API-compatible server uses",
+			ErrListMaybeTruncated, listPath, len(keysRaw), ConfigListPageSize, p.listPageSize)
+	}
 	for _, k := range keysRaw {
 		ks, ok := k.(string)
 		if !ok {
@@ -675,6 +723,41 @@ func (p *Provider) metadataFromKVv2(ref providers.SecretRef, data map[string]any
 // is copied, preserving the pre-existing default behavior. Non-string
 // elements fail loudly so a typo in chart values doesn't silently widen
 // the allowlist into a no-op.
+// readListPageSize accepts an int, a float64 (what a JSON number
+// unmarshals to) or a decimal string, so chart values and a job payload
+// both work. 0 and absent mean off.
+func readListPageSize(raw any) (int, error) {
+	var n int
+	switch v := raw.(type) {
+	case nil:
+		return 0, nil
+	case int:
+		n = v
+	case int64:
+		n = int(v)
+	case float64:
+		if v != float64(int(v)) {
+			return 0, fmt.Errorf("vault: %s must be a whole number, got %v", ConfigListPageSize, v)
+		}
+		n = int(v)
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return 0, nil
+		}
+		parsed, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, fmt.Errorf("vault: %s must be a whole number, got %q", ConfigListPageSize, v)
+		}
+		n = parsed
+	default:
+		return 0, fmt.Errorf("vault: %s must be a whole number, got %T", ConfigListPageSize, raw)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("vault: %s must not be negative, got %d", ConfigListPageSize, n)
+	}
+	return n, nil
+}
+
 func readLabelAllowlist(raw any) (map[string]struct{}, error) {
 	if raw == nil {
 		return nil, nil
