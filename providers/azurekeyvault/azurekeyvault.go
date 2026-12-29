@@ -537,12 +537,16 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 			return providers.SecretValue{}, fmt.Errorf(
 				"azurekeyvault: get %s: value is marked %q but is not valid base64", ref, binaryContentType)
 		}
-		return providers.SecretValue{Bytes: raw, ContentType: binaryInnerContentType}, nil
+		return providers.SecretValue{
+			Bytes: raw, ContentType: binaryInnerContentType, Version: valueVersion(resp),
+		}, nil
 	}
 	if ct == "" {
 		ct = textContentType
 	}
-	return providers.SecretValue{Bytes: []byte(*resp.Value), ContentType: ct}, nil
+	return providers.SecretValue{
+		Bytes: []byte(*resp.Value), ContentType: ct, Version: valueVersion(resp),
+	}, nil
 }
 
 // PutValue writes a new version. One SetSecret covers create and update:
@@ -796,6 +800,18 @@ func matchesAll(got, want map[string]string) bool {
 // and no value, rather than from GetSecret. PutValue runs in the agent
 // and is allowed to touch values, but there is no reason for a tag
 // lookup to pull one into memory.
+// valueVersion pulls the version out of the object identifier the Get
+// response carries, so a read-modify-write can pass it as IfMatch
+// (agent#73). Key Vault versions a secret per SetSecret, and the
+// identifier is {vault}/secrets/{name}/{version}.
+func valueVersion(resp azsecrets.GetSecretResponse) providers.SecretVersion {
+	_, version, ok := parseSecretID(resp.ID)
+	if !ok {
+		return providers.SecretVersion{}
+	}
+	return providers.SecretVersion{ID: version, CreatedAt: attrCreated(resp.Attributes)}
+}
+
 func (p *Provider) currentTags(ctx context.Context, name string) (map[string]*string, error) {
 	var (
 		selected *azsecrets.SecretProperties

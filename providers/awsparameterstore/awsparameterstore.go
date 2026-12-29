@@ -410,6 +410,10 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 	return providers.SecretValue{
 		Bytes:       []byte(derefString(out.Parameter.Value)),
 		ContentType: textContentType,
+		Version: providers.SecretVersion{
+			ID:        strconv.FormatInt(out.Parameter.Version, 10),
+			CreatedAt: derefTime(out.Parameter.LastModifiedDate),
+		},
 	}, nil
 }
 

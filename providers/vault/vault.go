@@ -396,6 +396,11 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 	return providers.SecretValue{
 		Bytes:       payload,
 		ContentType: "application/json",
+		// KV v2 returns data and metadata together, so the version
+		// these exact bytes came from is already in the response: no
+		// second call, and no window where it could have moved on
+		// (agent#73).
+		Version: providers.SecretVersion{ID: readVersionFromMetadata(resp.Data)},
 	}, nil
 }
 
@@ -620,6 +625,28 @@ func invalidPath(part, problem string) error {
 
 // walk recursively enumerates leaves under the configured prefix +
 // suffix. Suffix is the in-progress relative path during recursion.
+// readVersionFromMetadata pulls metadata.version out of a KV v2 read
+// response. Empty when absent, which leaves the caller with no
+// precondition rather than a wrong one.
+func readVersionFromMetadata(data map[string]any) string {
+	meta, ok := data["metadata"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	switch v := meta["version"].(type) {
+	case json.Number:
+		return v.String()
+	case string:
+		return v
+	case float64:
+		// Only reachable if the client is configured without
+		// UseNumber; included so a version is not silently lost.
+		return strconv.FormatInt(int64(v), 10)
+	default:
+		return ""
+	}
+}
+
 func (p *Provider) walk(ctx context.Context, prefix, suffix string, out *[]string) error {
 	listPath, err := p.listPath(prefix, suffix)
 	if err != nil {

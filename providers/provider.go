@@ -111,6 +111,21 @@ type SecretValue struct {
 	// ContentType describes the encoding of Bytes (e.g. "application/json",
 	// "text/plain"). It is metadata, not a value, and may be logged.
 	ContentType string
+	// Version identifies the version these Bytes came from.
+	//
+	// It is what makes a read-modify-write safe: a caller that reads,
+	// merges and writes back can pass this ID as PutOptions.IfMatch and
+	// have the write refused if anything changed in between. Without it
+	// the agent's patch flow could only read, merge and overwrite, so a
+	// change made by anyone else between the read and the write was
+	// silently lost (agent#73).
+	//
+	// GetMetadata is not a substitute: it is a second call, so the
+	// version it reports may not be the one the bytes came from.
+	//
+	// A provider that has no version concept leaves the ID empty, and a
+	// caller that passes an empty IfMatch gets no precondition.
+	Version SecretVersion
 }
 
 const redacted = "<redacted>"
