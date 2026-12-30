@@ -609,7 +609,16 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 	if !utf8.Valid(data) {
 		contentType = binaryContentType
 	}
-	return providers.SecretValue{Bytes: data, ContentType: contentType}, nil
+	return providers.SecretValue{
+		Bytes:       data,
+		ContentType: contentType,
+		// AccessSecretVersion echoes the version resource it served, so
+		// even a ref that asked for "latest" resolves to a concrete
+		// number here. PutValue still refuses IfMatch
+		// (ErrIfMatchUnsupported); reporting the version costs nothing
+		// and lets a caller detect a change it cannot prevent (agent#73).
+		Version: providers.SecretVersion{ID: lastSegment(out.GetName())},
+	}, nil
 }
 
 // PutValue writes a new secret version. Secret data is immutable in

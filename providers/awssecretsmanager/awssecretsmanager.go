@@ -268,7 +268,15 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 		}
 		return providers.SecretValue{}, fmt.Errorf("awssecretsmanager: get %s: %w", ref.Name, err)
 	}
-	v := providers.SecretValue{ContentType: "application/octet-stream"}
+	v := providers.SecretValue{
+		ContentType: "application/octet-stream",
+		// The version these bytes came from, so a caller doing a
+		// read-modify-write can pass it as IfMatch (agent#73).
+		Version: providers.SecretVersion{
+			ID:        derefString(out.VersionId),
+			CreatedAt: derefTime(out.CreatedDate),
+		},
+	}
 	switch {
 	case out.SecretString != nil:
 		v.Bytes = []byte(*out.SecretString)

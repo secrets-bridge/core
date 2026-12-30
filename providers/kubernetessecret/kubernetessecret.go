@@ -621,7 +621,13 @@ func (p *Provider) GetValue(ctx context.Context, ref providers.SecretRef) (provi
 		// err names no key and carries no bytes.
 		return providers.SecretValue{}, fmt.Errorf("kubernetessecret: get %s: %w", ref, err)
 	}
-	return providers.SecretValue{Bytes: bundle, ContentType: contentTypeJSON}, nil
+	return providers.SecretValue{
+		Bytes:       bundle,
+		ContentType: contentTypeJSON,
+		// The same resourceVersion PutValue sends as IfMatch, so a
+		// read-modify-write round-trips through one concept (agent#73).
+		Version: providers.SecretVersion{ID: resp.Metadata.ResourceVersion},
+	}, nil
 }
 
 // PutValue writes the value into the Secret's data map.
